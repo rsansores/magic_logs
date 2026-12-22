@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.1 — unreleased
+## 0.2.1 — 2026-12-22
 
 - **A cursor as text.** `Cursor` is `Display` and `FromStr`: the time in
   whole microseconds since the epoch, a `.`, and the id
