@@ -351,8 +351,8 @@ where
         .collect()
 }
 
-/// The distinct chunks the plan of `query` scans: its own SQL, explained
-/// with its own arguments.
+/// The distinct chunks of the hypertable the plan of `query` scans: its own
+/// SQL, explained with its own arguments.
 async fn chunks_scanned(
     pool: &PgPool,
     mut query: sqlx::QueryBuilder<'static, Postgres>,
@@ -365,14 +365,30 @@ async fn chunks_scanned(
         .fetch_one(pool)
         .await
         .unwrap();
-    let text = plan.to_string();
-    let mut chunks: Vec<String> = text
-        .match_indices("_hyper_")
-        .filter_map(|(i, _)| {
-            let rest = &text[i..];
-            rest.find("_chunk").map(|end| rest[..end].to_owned())
-        })
-        .collect();
+    // Every relation the plan names that is a chunk of the hypertable — not
+    // the compressed table behind one, which a release may name or not.
+    fn relations(node: &serde_json::Value, out: &mut Vec<String>) {
+        match node {
+            serde_json::Value::Object(fields) => {
+                for (key, value) in fields {
+                    match value.as_str() {
+                        Some(name)
+                            if key == "Relation Name"
+                                && name.starts_with("_hyper_")
+                                && name.ends_with("_chunk") =>
+                        {
+                            out.push(name.to_owned())
+                        }
+                        _ => relations(value, out),
+                    }
+                }
+            }
+            serde_json::Value::Array(items) => items.iter().for_each(|i| relations(i, out)),
+            _ => {}
+        }
+    }
+    let mut chunks = Vec::new();
+    relations(&plan, &mut chunks);
     chunks.sort();
     chunks.dedup();
     chunks
