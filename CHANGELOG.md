@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.1 — unreleased
+
+- **A cursor as text.** `Cursor` is `Display` and `FromStr`: the time in
+  microseconds since the epoch, a `.`, and the id
+  (`1762000000123456.0190…`), read back as the same cursor. Text that is not
+  one — no `.`, a time that is not a whole number, or one outside the years
+  1 to 9999 — is a `ParseCursorError`. `Cursor` is `PartialEq` and `Eq`.
+- **A row and its neighbours.** `record(spec, id, from, to)` reads the row
+  `id` whose time is within a window; `around(spec, &cursor, top, span,
+  each)` reads up to `each` rows either side of it within `span`, oldest
+  first, by time then id — of one `top` value when given, bound as a value
+  so a compressed chunk skips every other `top`'s segments. A negative
+  `each` is `Error::Limit`, a negative `span` `Error::Window`, a `top` of a
+  table without one `Error::NoTop`.
+- What the migration writes (`tests/golden/migration.sql`) and the rows the
+  explorer reads (`explorer/src/core/contract/rows.ts`) are unchanged; the
+  API only grows (`magic_logs/public-api/`), and the explorer's exports are
+  unchanged: a host upgrades by taking the version.
+
 ## 0.2.0 — 2026-11-08
 
 Breaking: a filter field holds a `Condition`, a histogram row's `level` is

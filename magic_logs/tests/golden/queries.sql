@@ -48,3 +48,12 @@ SELECT top, value, sum(n)::bigint AS count, min(first) AS first_at, max(last) AS
 
 -- grouped, searched: the rows
 SELECT top, value, sum(n)::bigint AS count, min(first) AS first_at, max(last) AS last_at FROM (SELECT "unit_id"::text AS top, "kind"::text AS value, count(*)::bigint AS n, min("at") AS first, max("at") AS last FROM "api"."events" WHERE "at" >= $1 AND "at" < $2 AND (f_unaccent("description"::text) ILIKE '%' || replace(replace(replace(f_unaccent($3), '\', '\\'), '%', '\%'), '_', '\_') || '%') GROUP BY 1, 2) AS parts GROUP BY 1, 2 ORDER BY 3 DESC, 1, 2 LIMIT $4;
+
+-- a record, by its id and a window of its time
+SELECT * FROM "api"."events" WHERE "id" = $1::uuid AND "at" >= $2 AND "at" <= $3;
+
+-- a record's neighbours, of its top
+SELECT * FROM ((SELECT * FROM "api"."events" WHERE "unit_id" = $1::uuid AND "at" >= $2 AND ("at", "id") < ($3, $4::uuid) ORDER BY "at" DESC, "id" DESC LIMIT $5) UNION ALL (SELECT * FROM "api"."events" WHERE "unit_id" = $6::uuid AND "at" <= $7 AND ("at", "id") >= ($8, $9::uuid) ORDER BY "at" ASC, "id" ASC LIMIT $10)) AS neighbours ORDER BY "at", "id";
+
+-- a record's neighbours, of every top
+SELECT * FROM ((SELECT * FROM "api"."events" WHERE "at" >= $1 AND ("at", "id") < ($2, $3::uuid) ORDER BY "at" DESC, "id" DESC LIMIT $4) UNION ALL (SELECT * FROM "api"."events" WHERE "at" <= $5 AND ("at", "id") >= ($6, $7::uuid) ORDER BY "at" ASC, "id" ASC LIMIT $8)) AS neighbours ORDER BY "at", "id";

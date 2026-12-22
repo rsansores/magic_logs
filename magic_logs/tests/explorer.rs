@@ -4,8 +4,8 @@
 
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use magic_logs::{
-    drift, facets, grouped, histogram, histogram_by, migration, page, Bucket, Condition, Cursor,
-    FacetCount, Filter, Governed, Group, MagicLog, Tier,
+    around, drift, facets, grouped, histogram, histogram_by, migration, page, record, Bucket,
+    Condition, Cursor, FacetCount, Filter, Governed, Group, MagicLog, Tier,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -314,6 +314,257 @@ async fn a_page_follows_its_cursor_newest_first(pool: PgPool) {
     };
     assert_eq!(count("  mundo   HOLA ").await, 58 * 3);
     assert_eq!(count("mundo adiós").await, 0);
+}
+
+/// The neighbours a host read by hand before `around`: one entity's rows
+/// within `span` either side, by time then id, `each` before and the row with
+/// `each` after it. `around` answers the same rows.
+async fn neighbours_by_hand(
+    pool: &PgPool,
+    row: &Event,
+    span: Duration,
+    each: i64,
+) -> Vec<(DateTime<Utc>, Uuid)> {
+    sqlx::query_as(
+        "SELECT at, id FROM ( \
+           (SELECT * FROM events \
+             WHERE unit_id = $1 AND at >= $2 AND (at, id) < ($3, $4) \
+             ORDER BY at DESC, id DESC LIMIT $6) \
+           UNION ALL \
+           (SELECT * FROM events \
+             WHERE unit_id = $1 AND at <= $5 AND (at, id) >= ($3, $4) \
+             ORDER BY at, id LIMIT $6 + 1) \
+         ) neighbours ORDER BY at, id",
+    )
+    .bind(row.unit_id)
+    .bind(row.at - span)
+    .bind(row.at)
+    .bind(row.id)
+    .bind(row.at + span)
+    .bind(each)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_record_is_found_by_its_id_and_read_with_its_neighbours(pool: PgPool) {
+    setup(&pool).await;
+    let spec = Event::SPEC;
+    // Three more rows of one unit at one instant, beside the one it has.
+    let unit = Uuid::parse_str("00000000-0000-0000-0000-0000000000a1").unwrap();
+    let instant = day() + Duration::hours(30);
+    sqlx::query(
+        "INSERT INTO private.events (id, at, tenant_id, zone_id, level, kind, unit_id, description) \
+         SELECT gen_random_uuid(), $1, $2, $3, 'Info', 'door', $4, 'tie' FROM generate_series(1, 3)",
+    )
+    .bind(instant)
+    .bind(TENANT)
+    .bind(Uuid::from_u128(2))
+    .bind(unit)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let rows: Vec<Event> =
+        sqlx::query_as("SELECT * FROM events WHERE unit_id = $1 ORDER BY at, id")
+            .bind(unit)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let find = |id: &str, from, to| {
+        let (pool, query) = (pool.clone(), record(&spec, id, from, to).unwrap());
+        async move {
+            let mut query = query;
+            query
+                .build_query_as::<Event>()
+                .fetch_optional(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    let ask = |at: Cursor, top: Option<String>, span, each| {
+        let pool = pool.clone();
+        async move {
+            around(&spec, &at, top.as_deref(), span, each)
+                .unwrap()
+                .build_query_as::<Event>()
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+                .iter()
+                .map(|e| (e.at, e.id))
+                .collect::<Vec<_>>()
+        }
+    };
+    let cursor = |e: &Event| Cursor {
+        time: e.at,
+        id: e.id.to_string(),
+    };
+
+    // Found at its instant, or anywhere in a window holding it; not outside.
+    let row = rows.iter().find(|e| e.at == instant).unwrap();
+    let id = row.id.to_string();
+    assert_eq!(
+        find(&id, instant, instant).await.map(|e| e.id),
+        Some(row.id)
+    );
+    let hour = Duration::hours(1);
+    assert_eq!(
+        find(&id, instant - hour, instant + hour)
+            .await
+            .map(|e| e.id),
+        Some(row.id)
+    );
+    assert!(find(&id, instant + hour, instant + hour * 2)
+        .await
+        .is_none());
+    assert!(
+        find(&Uuid::nil().to_string(), day(), day() + Duration::days(4))
+            .await
+            .is_none()
+    );
+
+    // The same rows as by hand, for the first row, the last, those tied at
+    // one instant, any span and any number either side.
+    let ties: Vec<&Event> = rows.iter().filter(|e| e.at == instant).collect();
+    assert_eq!(ties.len(), 4);
+    let top = Some(unit.to_string());
+    for row in [&rows[0], &rows[rows.len() - 1], &rows[100]]
+        .into_iter()
+        .chain(ties.iter().copied())
+    {
+        for (span, each) in [
+            (Duration::hours(1), 10),
+            (Duration::hours(6), 3),
+            (Duration::minutes(5), 10),
+            (Duration::zero(), 10),
+            (Duration::days(1), 0),
+        ] {
+            let asked = ask(cursor(row), top.clone(), span, each).await;
+            assert_eq!(
+                asked,
+                neighbours_by_hand(&pool, row, span, each).await,
+                "{} by {span} and {each}",
+                row.at
+            );
+            assert!(asked.contains(&(row.at, row.id)));
+        }
+    }
+    // Rows of one instant are each other's neighbours, by id.
+    let tied = ask(cursor(ties[1]), top.clone(), Duration::zero(), 10).await;
+    let mut ids: Vec<(DateTime<Utc>, Uuid)> = ties.iter().map(|e| (e.at, e.id)).collect();
+    ids.sort();
+    assert_eq!(tied, ids);
+    // An hour either side of a row every ten minutes: six before, six after.
+    let middle = &rows[100];
+    let near = ask(cursor(middle), top.clone(), hour, 10).await;
+    assert_eq!(near.len(), 13);
+    assert_eq!(near[6], (middle.at, middle.id));
+    assert!(near.windows(2).all(|w| w[0] < w[1]));
+    assert!(near
+        .iter()
+        .all(|(at, _)| *at >= middle.at - hour && *at <= middle.at + hour));
+    // Of every top: the three units' rows of each instant.
+    let every = ask(cursor(middle), None, Duration::minutes(10), 10).await;
+    assert_eq!(every.len(), 9);
+    // A row the view does not hold: what lies from its place on.
+    let gone = Cursor {
+        time: middle.at,
+        id: Uuid::nil().to_string(),
+    };
+    let after = ask(gone, top.clone(), Duration::days(1), 2).await;
+    assert_eq!(after.len(), 5);
+    assert!(!after.iter().any(|(_, id)| id.is_nil()));
+}
+
+#[test]
+fn a_cursor_reads_back_from_its_text() {
+    let id = Uuid::parse_str("0190f2a1-7c2b-7d3e-8f00-0123456789ab").unwrap();
+    for micros in [1_762_000_000_123_456, -5, 0] {
+        let cursor = Cursor {
+            time: DateTime::from_timestamp_micros(micros).unwrap(),
+            id: id.to_string(),
+        };
+        let text = cursor.to_string();
+        assert_eq!(text, format!("{micros}.{id}"));
+        assert_eq!(text.parse::<Cursor>(), Ok(cursor));
+    }
+    // The id is everything after the first `.`, whatever its type.
+    assert_eq!(
+        "7.a.b".parse::<Cursor>().map(|c| c.id),
+        Ok("a.b".to_owned())
+    );
+    let ancient = format!("-220000000000000000.{id}");
+    let past = format!(
+        "{}.{id}",
+        Utc.with_ymd_and_hms(10000, 1, 1, 0, 0, 0)
+            .unwrap()
+            .timestamp_micros()
+    );
+    for bad in [
+        "",
+        "1",
+        "x.y",
+        "1,5.x",
+        "99999999999999999999.0",
+        &ancient,
+        &past,
+    ] {
+        assert_eq!(
+            bad.parse::<Cursor>(),
+            Err(magic_logs::ParseCursorError(bad.to_owned())),
+            "{bad:?} read as a cursor"
+        );
+    }
+    let last = Utc.with_ymd_and_hms(9999, 12, 31, 23, 59, 59).unwrap();
+    let first = Utc.with_ymd_and_hms(1, 1, 1, 0, 0, 0).unwrap();
+    for time in [first, last] {
+        let cursor = Cursor {
+            time,
+            id: "x".into(),
+        };
+        assert_eq!(cursor.to_string().parse::<Cursor>(), Ok(cursor));
+    }
+}
+
+#[test]
+fn a_record_and_its_neighbours_are_held_to_the_table() {
+    use magic_logs::Error;
+    let spec = Event::SPEC;
+    let at = Cursor {
+        time: day(),
+        id: Uuid::nil().to_string(),
+    };
+    assert_eq!(
+        record(&spec, "x", day(), day() - Duration::microseconds(1)).err(),
+        Some(Error::Window)
+    );
+    assert!(record(&spec, "x", day(), day()).is_ok());
+    assert_eq!(
+        around(&spec, &at, None, Duration::hours(1), -1).err(),
+        Some(Error::Limit)
+    );
+    assert_eq!(
+        around(&spec, &at, None, -Duration::microseconds(1), 1).err(),
+        Some(Error::Window)
+    );
+    // No overflow at either end of time, or of the count.
+    assert!(around(&spec, &at, None, Duration::MAX, i64::MAX).is_ok());
+
+    #[derive(MagicLog)]
+    #[log(name = "plain", schema = "private")]
+    #[allow(dead_code)]
+    struct Plain {
+        #[log(id)]
+        id: Uuid,
+        #[log(time)]
+        at: DateTime<Utc>,
+    }
+    assert_eq!(
+        around(&Plain::SPEC, &at, Some("x"), Duration::hours(1), 1).err(),
+        Some(Error::NoTop)
+    );
+    assert!(around(&Plain::SPEC, &at, None, Duration::hours(1), 1).is_ok());
 }
 
 #[test]

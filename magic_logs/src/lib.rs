@@ -6,7 +6,8 @@
 //! [`migration`] prints the SQL that makes the table a compressed hypertable
 //! — counted by hour and by day, and per `top`, when it counts something; [`page`], [`histogram`],
 //! [`facets`] and [`grouped`] build the queries, each read from the cheapest
-//! table that answers it. Authorization is the host's: every relation is read
+//! table that answers it; [`record`] and [`around`] read one row and its
+//! neighbours. Authorization is the host's: every relation is read
 //! through a view the host makes, in [`Spec::view_schema`].
 //!
 //! ```no_run
@@ -82,8 +83,8 @@ pub use drift::{drift, Drift};
 pub use magic_logs_derive::MagicLog;
 pub use migration::{migration, Governed};
 pub use query::{
-    facets, grouped, histogram, histogram_by, histogram_tier, page, parts, Bucket, Condition,
-    Cursor, FacetCount, Filter, Group, Part,
+    around, facets, grouped, histogram, histogram_by, histogram_tier, page, parts, record, Bucket,
+    Condition, Cursor, FacetCount, Filter, Group, ParseCursorError, Part,
 };
 pub use spec::{Column, Field, MagicLog, Sparse, Spec, Storage, Tier};
 

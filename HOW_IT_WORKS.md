@@ -155,6 +155,23 @@ count is any facet's sum (the level's, with nothing chosen of it — or the
 chosen values' counts when something is). The histogram's sum counts the
 whole buckets the window touches, which may reach past it.
 
+A cursor is written as text — the time in microseconds since the epoch, a
+`.`, the id — and read back the same (`Display`, `FromStr`); a time outside
+the years 1 to 9999 is refused before any database sees it.
+
+## Neighbours
+
+`around` reads the rows either side of one row by the page's own order:
+`(time, id) < (row)` newest first for those before, `(time, id) >= (row)`
+oldest first for the row and those after, each `LIMIT`ed and bounded by the
+span in the form chunks are excluded by, then put oldest first. Two rows of
+one instant are each other's neighbours, ordered by id, not lost. The `top`
+is a value bound into both halves, not a sub-select of the row's: a
+compressed chunk segmented by the `top` skips the other segments only for a
+value it knows when the plan starts. So a host reads the row first —
+`record`, by its id within a window of its time, which bounds the chunks
+read — and asks `around` with what the row holds.
+
 ## Governing
 
 magic_logs owns no authorization, and the tables cannot carry it:

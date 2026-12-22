@@ -130,12 +130,54 @@ impl Filter {
 }
 
 /// Where a page ends: the next one begins after this row.
-#[derive(Debug, Clone)]
+///
+/// As text — a page's `next` in a URL — it is the time in microseconds since
+/// the Unix epoch, a `.`, and the id as it is: `1762000000123456.0190…`.
+/// [`FromStr`](std::str::FromStr) reads back what [`Display`](std::fmt::Display)
+/// writes, the same cursor, and refuses any other text; the id is read as
+/// text, for the database to cast as it casts a page's.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cursor {
     /// The row's time.
     pub time: DateTime<Utc>,
     /// The row's id, written as SQL reads the id's type from text.
     pub id: String,
+}
+
+impl std::fmt::Display for Cursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}", self.time.timestamp_micros(), self.id)
+    }
+}
+
+/// Text that is not a [`Cursor`]: no `.`, a time that is not a whole number
+/// of microseconds, or one outside the years 1 to 9999.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("`{0}` is not a cursor")]
+pub struct ParseCursorError(pub String);
+
+impl std::str::FromStr for Cursor {
+    type Err = ParseCursorError;
+
+    /// The cursor `text` names. The time is held to the years 1 to 9999 —
+    /// those ISO 8601 writes in four digits, and every database and `chrono`
+    /// hold — so a cursor no row wrote is refused here, not by the database
+    /// it would be sent to. Everything after the first `.` is the id.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        use chrono::Datelike;
+        let refused = || ParseCursorError(text.to_owned());
+        let (micros, id) = text.split_once('.').ok_or_else(refused)?;
+        let time = micros
+            .parse::<i64>()
+            .ok()
+            .and_then(DateTime::from_timestamp_micros)
+            .filter(|t| (1..=9999).contains(&t.year()))
+            .ok_or_else(refused)?;
+        Ok(Self {
+            time,
+            id: id.to_owned(),
+        })
+    }
 }
 
 /// One bar of the histogram: the rows holding `stack` in the bucket that
@@ -477,6 +519,117 @@ pub fn page(
     }
     qb.push(format!(" ORDER BY {time} DESC, {id} DESC LIMIT "));
     qb.push_bind(limit);
+    Ok(qb)
+}
+
+/// The row `id` whose time lies between `from` and `to`, both inclusive:
+/// every column of the readable view, or no row. The time bounds the chunks
+/// read; a host that knows the row's instant gives it as both.
+pub fn record(
+    spec: &Spec,
+    id: &str,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> Result<QueryBuilder<'static, Postgres>, Error> {
+    if to < from {
+        return Err(Error::Window);
+    }
+    let time = ident(spec.time);
+    let mut qb = QueryBuilder::new(format!(
+        "SELECT * FROM {} WHERE {} = ",
+        source(spec, Tier::Raw),
+        ident(spec.id.name)
+    ));
+    qb.push_bind(id.to_owned());
+    qb.push(format!("::{} AND {time} >= ", spec.id.sql));
+    qb.push_bind(from);
+    qb.push(format!(" AND {time} <= "));
+    qb.push_bind(to);
+    Ok(qb)
+}
+
+/// The row at `at` and its neighbours, oldest first — by time, then id:
+/// up to `each` rows before it within `span`, the row itself when the view
+/// holds it, and up to `each` after it within `span` (`each + 1` from it on
+/// when it is not there). Both ends of the span are inclusive. Of the
+/// `top` value `top` alone when given — the rows one entity made — of every
+/// row otherwise; no filter narrows them. Two rows of one instant are each
+/// other's neighbours, ordered by id.
+///
+/// `top` is a value, not a question, so a compressed chunk skips every other
+/// `top`'s segments: a host reads the row first ([`record`]) and asks this
+/// with what it holds.
+pub fn around(
+    spec: &Spec,
+    at: &Cursor,
+    top: Option<&str>,
+    span: Duration,
+    each: i64,
+) -> Result<QueryBuilder<'static, Postgres>, Error> {
+    if each < 0 {
+        return Err(Error::Limit);
+    }
+    if span < Duration::zero() {
+        return Err(Error::Window);
+    }
+    let top = match top {
+        Some(value) => Some((spec.top.ok_or(Error::NoTop)?, value)),
+        None => None,
+    };
+    let (time, id) = (ident(spec.time), ident(spec.id.name));
+    let mut qb = QueryBuilder::new("SELECT * FROM (");
+    for (i, (bound, op, keyed, order, more)) in [
+        (
+            at.time
+                .checked_sub_signed(span)
+                .unwrap_or(DateTime::<Utc>::MIN_UTC),
+            ">=",
+            "<",
+            "DESC",
+            0,
+        ),
+        (
+            at.time
+                .checked_add_signed(span)
+                .unwrap_or(DateTime::<Utc>::MAX_UTC),
+            "<=",
+            ">=",
+            "ASC",
+            1,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if i > 0 {
+            qb.push(" UNION ALL ");
+        }
+        qb.push(format!("(SELECT * FROM {} WHERE ", source(spec, Tier::Raw)));
+        if let Some((column, value)) = top {
+            let bare = bare_type(column.sql);
+            let (open, close) = if immutable_input(&bare) {
+                ("", "")
+            } else {
+                ("(SELECT ", ")")
+            };
+            qb.push(format!("{} = {open}", ident(column.name)));
+            qb.push_bind(value.to_owned());
+            qb.push(format!("::{bare}{close} AND "));
+        }
+        qb.push(format!("{time} {op} "));
+        qb.push_bind(bound);
+        qb.push(format!(" AND ({time}, {id}) {keyed} ("));
+        qb.push_bind(at.time);
+        qb.push(", ");
+        qb.push_bind(at.id.clone());
+        qb.push(format!(
+            "::{}) ORDER BY {time} {order}, {id} {order} LIMIT ",
+            spec.id.sql
+        ));
+        qb.push_bind(each.saturating_add(more));
+        qb.push(")");
+    }
+    qb.push(format!(") AS neighbours ORDER BY {time}, {id}"));
     Ok(qb)
 }
 

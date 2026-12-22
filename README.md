@@ -261,17 +261,30 @@ min, max })`, either bound left out; the counts answer it when they keep
 the field. `histogram` stacks by the table's `stack`; `histogram_by` by any
 field, or by none.
 
+A cursor crosses a URL as text: `cursor.to_string()` writes it
+(`1762000000123456.0190…`, the time in microseconds and the id) and
+`text.parse::<Cursor>()` reads it back, refusing anything else with a
+[`ParseCursorError`](https://docs.rs/magic_logs/latest/magic_logs/struct.ParseCursorError.html).
+
+One row and what happened around it is two questions: `record(spec, id,
+from, to)` finds the row by its id within a window of its time, and
+`around(spec, &cursor, top, span, each)` reads up to `each` rows either side
+of it within `span`, oldest first — of the row's `top` when given, so a
+compressed chunk skips every other `top`'s segments.
+
 | question | reads |
 |---|---|
 | `page` | the rows, from `(time DESC, id DESC)`, or a field's own index |
 | `histogram`, `histogram_by` | the daily counts for a step of whole days, the hourly ones for whole hours (per `top` when it names the `top`); the rows for a finer step, or a stack no count keeps; each bar its bucket, whole |
 | `facets` | exact, in parts: whole days from the daily counts, whole hours from the hourly, the edge minutes from the rows; the rows alone for what no count keeps |
 | `grouped` | exact, in the same parts of the counts per `top`; the rows alone for what they do not keep |
+| `record` | the rows of the chunks the window touches, by the id |
+| `around` | the rows, from `(top, time DESC, id DESC)` when it names the `top`, from `(time DESC, id DESC)` otherwise |
 
 A refused question — a window that ends before it begins, a field the table
 does not have, one named twice, a search of a table that searches nothing,
 a step shorter than a microsecond or not whole microseconds, a negative
-limit, a value a `bit(n)` or `"char"` column cannot hold whole — is an
+limit or span, neighbours of a `top` the table does not have, a value a `bit(n)` or `"char"` column cannot hold whole — is an
 [`Error`](https://docs.rs/magic_logs/latest/magic_logs/enum.Error.html),
 before any SQL is written: answer it as the caller's mistake. A value is
 sent as text and cast by the database to the column's type: one that does
