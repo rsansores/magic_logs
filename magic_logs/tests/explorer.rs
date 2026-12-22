@@ -4,10 +4,10 @@
 
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use magic_logs::{
-    drift, facets, grouped, histogram, histogram_by, migration, page, Bucket, Condition, Cursor,
-    FacetCount, Filter, Governed, Group, MagicLog, Tier,
+    around, drift, facets, grouped, histogram, histogram_by, migration, page, record, Bucket,
+    Condition, Cursor, FacetCount, Filter, Governed, Group, MagicLog, Tier,
 };
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres};
 use uuid::Uuid;
 
 #[derive(MagicLog, sqlx::FromRow, Debug, Clone)]
@@ -314,6 +314,449 @@ async fn a_page_follows_its_cursor_newest_first(pool: PgPool) {
     };
     assert_eq!(count("  mundo   HOLA ").await, 58 * 3);
     assert_eq!(count("mundo adiós").await, 0);
+}
+
+/// What `around` should answer, worked out in Rust from every row, oldest
+/// first: of `top` when given, up to `each` rows before `at` within `span`,
+/// and up to `each + 1` from it on within `span`.
+fn neighbours_of<T>(
+    rows: &[(DateTime<Utc>, Uuid, T)],
+    at: (DateTime<Utc>, Uuid),
+    top: Option<&T>,
+    span: Duration,
+    each: usize,
+) -> Vec<(DateTime<Utc>, Uuid)>
+where
+    T: PartialEq,
+{
+    let of_top: Vec<(DateTime<Utc>, Uuid)> = rows
+        .iter()
+        .filter(|(_, _, t)| top.is_none_or(|top| t == top))
+        .map(|(at, id, _)| (*at, *id))
+        .collect();
+    let before: Vec<_> = of_top
+        .iter()
+        .filter(|r| **r < at && r.0 >= at.0 - span)
+        .copied()
+        .collect();
+    let from_it = of_top
+        .iter()
+        .filter(|r| **r >= at && r.0 <= at.0 + span)
+        .copied()
+        .take(each + 1);
+    before[before.len().saturating_sub(each)..]
+        .iter()
+        .copied()
+        .chain(from_it)
+        .collect()
+}
+
+/// The distinct chunks of the hypertable the plan of `query` scans: its own
+/// SQL, explained with its own arguments.
+async fn chunks_scanned(
+    pool: &PgPool,
+    mut query: sqlx::QueryBuilder<'static, Postgres>,
+) -> Vec<String> {
+    use sqlx::Execute;
+    let mut built = query.build();
+    let sql = format!("EXPLAIN (FORMAT JSON) {}", built.sql());
+    let arguments = built.take_arguments().unwrap().unwrap();
+    let plan: serde_json::Value = sqlx::query_scalar_with(&sql, arguments)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    // Every relation the plan names that is a chunk of the hypertable — not
+    // the compressed table behind one, which a release may name or not.
+    fn relations(node: &serde_json::Value, out: &mut Vec<String>) {
+        match node {
+            serde_json::Value::Object(fields) => {
+                for (key, value) in fields {
+                    match value.as_str() {
+                        Some(name)
+                            if key == "Relation Name"
+                                && name.starts_with("_hyper_")
+                                && name.ends_with("_chunk") =>
+                        {
+                            out.push(name.to_owned())
+                        }
+                        _ => relations(value, out),
+                    }
+                }
+            }
+            serde_json::Value::Array(items) => items.iter().for_each(|i| relations(i, out)),
+            _ => {}
+        }
+    }
+    let mut chunks = Vec::new();
+    relations(&plan, &mut chunks);
+    chunks.sort();
+    chunks.dedup();
+    chunks
+}
+
+async fn compress_events(pool: &PgPool) {
+    let compressed: i64 =
+        sqlx::query_scalar("SELECT count(compress_chunk(c)) FROM show_chunks('private.events') c")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert!(compressed >= 4, "{compressed} chunks compressed");
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_record_is_found_by_its_id_and_read_with_its_neighbours(pool: PgPool) {
+    setup(&pool).await;
+    let spec = Event::SPEC;
+    // Three more rows of one unit at one instant, beside the one it has.
+    let unit = Uuid::parse_str("00000000-0000-0000-0000-0000000000a1").unwrap();
+    let instant = day() + Duration::hours(30);
+    sqlx::query(
+        "INSERT INTO private.events (id, at, tenant_id, zone_id, level, kind, unit_id, description) \
+         SELECT gen_random_uuid(), $1, $2, $3, 'Info', 'door', $4, 'tie' FROM generate_series(1, 3)",
+    )
+    .bind(instant)
+    .bind(TENANT)
+    .bind(Uuid::from_u128(2))
+    .bind(unit)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let every: Vec<(DateTime<Utc>, Uuid, Uuid)> =
+        sqlx::query_as("SELECT at, id, unit_id FROM events ORDER BY at, id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let rows: Vec<(DateTime<Utc>, Uuid)> = every
+        .iter()
+        .filter(|(_, _, u)| *u == unit)
+        .map(|(at, id, _)| (*at, *id))
+        .collect();
+    let ties: Vec<(DateTime<Utc>, Uuid)> =
+        rows.iter().filter(|r| r.0 == instant).copied().collect();
+    assert_eq!(ties.len(), 4);
+    let cursor = |(time, id): (DateTime<Utc>, Uuid)| Cursor {
+        time,
+        id: id.to_string(),
+    };
+    let hour = Duration::hours(1);
+    let top = unit.to_string();
+
+    // Asked before the chunks are compressed and after: the same answers,
+    // each the one worked out from every row.
+    for compressed in [false, true] {
+        if compressed {
+            compress_events(&pool).await;
+        }
+        let find = |id: Uuid, from, to| {
+            let (pool, query) = (
+                pool.clone(),
+                record(&spec, &id.to_string(), from, to).unwrap(),
+            );
+            async move {
+                let mut query = query;
+                query
+                    .build_query_as::<Event>()
+                    .fetch_optional(&pool)
+                    .await
+                    .unwrap()
+                    .map(|e| e.id)
+            }
+        };
+        let ask = |at: Cursor, top: Option<String>, span, each| {
+            let pool = pool.clone();
+            async move {
+                around(&spec, &at, top.as_deref(), span, each)
+                    .unwrap()
+                    .build_query_as::<Event>()
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|e| (e.at, e.id))
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        // Found at its instant, or anywhere in a window holding it; not outside.
+        let row = ties[0];
+        assert_eq!(find(row.1, instant, instant).await, Some(row.1));
+        assert_eq!(
+            find(row.1, instant - hour, instant + hour).await,
+            Some(row.1)
+        );
+        assert_eq!(find(row.1, instant + hour, instant + hour * 2).await, None);
+        assert_eq!(
+            find(Uuid::nil(), day(), day() + Duration::days(4)).await,
+            None
+        );
+
+        // The first row, the last, one in the middle and those tied at one
+        // instant, for any span and any number either side.
+        for row in [rows[0], rows[rows.len() - 1], rows[100]]
+            .into_iter()
+            .chain(ties.iter().copied())
+        {
+            for (span, each) in [
+                (hour, 10),
+                (Duration::hours(6), 3),
+                (Duration::minutes(5), 10),
+                (Duration::zero(), 10),
+                (Duration::days(1), 0),
+            ] {
+                let asked = ask(cursor(row), Some(top.clone()), span, each).await;
+                assert_eq!(
+                    asked,
+                    neighbours_of(&every, row, Some(&unit), span, each as usize),
+                    "{} by {span} and {each}, compressed: {compressed}",
+                    row.0
+                );
+                assert!(asked.contains(&row));
+            }
+        }
+        // Rows of one instant are each other's neighbours, by id.
+        let mut sorted = ties.clone();
+        sorted.sort();
+        assert_eq!(
+            ask(cursor(ties[1]), Some(top.clone()), Duration::zero(), 10).await,
+            sorted
+        );
+        // An hour either side of a row every ten minutes: six before, six after.
+        let middle = rows[100];
+        let near = ask(cursor(middle), Some(top.clone()), hour, 10).await;
+        assert_eq!(near.len(), 13);
+        assert_eq!(near[6], middle);
+        // Of every top: the three units' rows of each instant.
+        let all = ask(cursor(middle), None, Duration::minutes(10), 10).await;
+        assert_eq!(all.len(), 9);
+        assert_eq!(
+            all,
+            neighbours_of(&every, middle, None, Duration::minutes(10), 10)
+        );
+        // A row the view does not hold: what lies from its place on.
+        let gone = Cursor {
+            time: middle.0,
+            id: Uuid::nil().to_string(),
+        };
+        let after = ask(gone, Some(top.clone()), Duration::days(1), 2).await;
+        assert_eq!(after.len(), 5);
+        assert!(!after.iter().any(|(_, id)| id.is_nil()));
+        // A span past what PostgreSQL holds reaches to its ends: every row
+        // either side, not a refused timestamp.
+        let unbounded = ask(cursor(middle), Some(top.clone()), Duration::MAX, 1_000_000).await;
+        assert_eq!(unbounded.len(), rows.len());
+    }
+
+    // Each half reads only the chunks between the row and its span's end:
+    // one day's chunk for a row inside it, whatever the table keeps around it.
+    let all_chunks: i64 = sqlx::query_scalar("SELECT count(*) FROM show_chunks('private.events')")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let query = around(&spec, &cursor(rows[100]), Some(&top), hour, 10).unwrap();
+    let scanned = chunks_scanned(&pool, query).await;
+    assert_eq!(scanned.len(), 1, "{scanned:?} of {all_chunks} chunks");
+}
+
+/// A table whose `top` is an enum: its value cast once, in an InitPlan, as
+/// a compressed chunk's filter needs.
+#[derive(MagicLog, sqlx::FromRow, Debug)]
+#[log(
+    name = "marks",
+    schema = "private",
+    chunk = "1 day",
+    compress_after = "2 days",
+    segment_by = "level"
+)]
+struct Mark {
+    #[log(id)]
+    id: Uuid,
+    #[log(time)]
+    at: DateTime<Utc>,
+    #[log(top, sql = "level")]
+    level: Level,
+}
+
+#[sqlx::test(migrations = false)]
+async fn neighbours_of_a_top_cast_once_are_read_from_compressed_chunks(pool: PgPool) {
+    sqlx::raw_sql(
+        "CREATE EXTENSION IF NOT EXISTS timescaledb; \
+         CREATE TYPE level AS ENUM ('Info', 'Warning', 'Error'); CREATE SCHEMA private; \
+         CREATE TABLE private.marks (id uuid NOT NULL, at timestamptz NOT NULL, \
+             level level NOT NULL, PRIMARY KEY (id, at));",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(&held(migration(&Mark::SPEC, plain)))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(&format!(
+        "INSERT INTO private.marks SELECT gen_random_uuid(), '{start}'::timestamptz + n * interval '7 minutes', \
+                (ARRAY['Info','Warning','Error']::level[])[1 + n % 3] FROM generate_series(0, 4 * 206) n; \
+         SELECT count(compress_chunk(c)) FROM show_chunks('private.marks') c;",
+        start = day().to_rfc3339()
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let every: Vec<(DateTime<Utc>, Uuid, Level)> =
+        sqlx::query_as("SELECT at, id, level FROM marks ORDER BY at, id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let _ = |m: Mark| (m.id, m.at, m.level);
+    for i in [0, 300, every.len() - 1] {
+        let (time, id, level) = every[i];
+        let at = Cursor {
+            time,
+            id: id.to_string(),
+        };
+        let name = format!("{level:?}");
+        let mark: Option<Mark> = record(&Mark::SPEC, &at.id, time, time)
+            .unwrap()
+            .build_query_as()
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+        assert_eq!(mark.map(|m| m.id), Some(id));
+        for (span, each) in [(Duration::hours(2), 4), (Duration::days(2), 50)] {
+            let asked: Vec<(DateTime<Utc>, Uuid)> =
+                around(&Mark::SPEC, &at, Some(&name), span, each)
+                    .unwrap()
+                    .build_query_as::<Mark>()
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|m| (m.at, m.id))
+                    .collect();
+            assert_eq!(
+                asked,
+                neighbours_of(&every, (time, id), Some(&level), span, each as usize),
+                "row {i} by {span} and {each}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_cursor_reads_back_from_its_text() {
+    let id = Uuid::parse_str("0190f2a1-7c2b-7d3e-8f00-0123456789ab").unwrap();
+    let earliest = Utc.with_ymd_and_hms(-4713, 11, 24, 0, 0, 0).unwrap();
+    for time in [
+        DateTime::from_timestamp_micros(1_762_000_000_123_456).unwrap(),
+        DateTime::from_timestamp_micros(-5).unwrap(),
+        DateTime::from_timestamp_micros(0).unwrap(),
+        earliest,
+        Utc.with_ymd_and_hms(1, 1, 1, 0, 0, 0).unwrap(),
+        Utc.with_ymd_and_hms(9999, 12, 31, 23, 59, 59).unwrap(),
+        Utc.with_ymd_and_hms(10000, 1, 1, 0, 0, 0).unwrap(),
+        DateTime::<Utc>::MAX_UTC - Duration::nanoseconds(999),
+    ] {
+        let cursor = Cursor {
+            time,
+            id: id.to_string(),
+        };
+        let text = cursor.to_string();
+        assert_eq!(text, format!("{}.{id}", time.timestamp_micros()));
+        assert_eq!(text.parse::<Cursor>(), Ok(cursor), "{time}");
+    }
+    // To the microsecond: a finer time is written cut to it.
+    let fine = DateTime::from_timestamp_micros(1_762_000_000_123_456).unwrap()
+        + Duration::nanoseconds(789);
+    let written = Cursor {
+        time: fine,
+        id: "x".into(),
+    }
+    .to_string();
+    assert_eq!(written, "1762000000123456.x");
+    assert_eq!(
+        written.parse::<Cursor>().map(|c| c.time),
+        Ok(fine - Duration::nanoseconds(789))
+    );
+    // The id is everything after the first `.`, whatever its type.
+    assert_eq!(
+        "7.a.b".parse::<Cursor>().map(|c| c.id),
+        Ok("a.b".to_owned())
+    );
+    let before = format!("{}.{id}", earliest.timestamp_micros() - 1);
+    for bad in [
+        "",
+        "1",
+        "x.y",
+        "1,5.x",
+        " 1.x",
+        "+1.x",
+        "01.x",
+        "-0.x",
+        "-01.x",
+        "99999999999999999999.0",
+        &before,
+    ] {
+        assert_eq!(
+            bad.parse::<Cursor>(),
+            Err(magic_logs::ParseCursorError(bad.to_owned())),
+            "{bad:?} read as a cursor"
+        );
+    }
+}
+
+#[test]
+fn a_record_and_its_neighbours_are_held_to_the_table() {
+    use magic_logs::Error;
+    let spec = Event::SPEC;
+    let at = Cursor {
+        time: day(),
+        id: Uuid::nil().to_string(),
+    };
+    assert_eq!(
+        record(&spec, "x", day(), day() - Duration::microseconds(1)).err(),
+        Some(Error::Window)
+    );
+    assert!(record(&spec, "x", day(), day()).is_ok());
+    assert_eq!(
+        around(&spec, &at, None, Duration::hours(1), -1).err(),
+        Some(Error::Limit)
+    );
+    assert_eq!(
+        around(&spec, &at, None, -Duration::microseconds(1), 1).err(),
+        Some(Error::Window)
+    );
+
+    #[derive(MagicLog)]
+    #[log(name = "plain", schema = "private")]
+    struct Plain {
+        #[log(id)]
+        id: Uuid,
+        #[log(time)]
+        at: DateTime<Utc>,
+    }
+    let _ = |p: Plain| (p.id, p.at);
+    assert_eq!(
+        around(&Plain::SPEC, &at, Some("x"), Duration::hours(1), 1).err(),
+        Some(Error::NoTop)
+    );
+    assert!(around(&Plain::SPEC, &at, None, Duration::hours(1), 1).is_ok());
+
+    // A `top` value its column cannot hold whole is refused, as a filter's
+    // is: the cast would cut it into another entity's.
+    #[derive(MagicLog)]
+    #[log(name = "coded", schema = "private")]
+    struct Coded {
+        #[log(id)]
+        id: Uuid,
+        #[log(time)]
+        at: DateTime<Utc>,
+        #[log(top, sql = "bit(3)")]
+        code: String,
+    }
+    let _ = |c: Coded| (c.id, c.at, c.code);
+    assert_eq!(
+        around(&Coded::SPEC, &at, Some("1010"), Duration::hours(1), 1).err(),
+        Some(Error::DoesNotFit("code".into(), "1010".into()))
+    );
+    assert!(around(&Coded::SPEC, &at, Some("101"), Duration::hours(1), 1).is_ok());
 }
 
 #[test]

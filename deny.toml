@@ -9,6 +9,9 @@ all-features = true
 # graph (by default only a direct dependency is looked at); a yanked version too.
 yanked = "deny"
 unmaintained = "all"
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, not vulnerable; its types are in the API, so leaving it is a breaking release of its own" },
+]
 
 [licenses]
 # The example (publish = false) carries no license of its own.

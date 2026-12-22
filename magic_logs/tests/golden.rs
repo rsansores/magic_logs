@@ -4,8 +4,8 @@
 
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use magic_logs::{
-    facets, grouped, histogram, histogram_by, migration, page, Condition, Cursor, Filter, Governed,
-    MagicLog,
+    around, facets, grouped, histogram, histogram_by, migration, page, record, Condition, Cursor,
+    Filter, Governed, MagicLog,
 };
 use uuid::Uuid;
 
@@ -253,6 +253,38 @@ fn queries() -> String {
     add(
         "grouped, searched: the rows",
         grouped(&spec, &week.clone().search("gate"), "kind", 50)
+            .unwrap()
+            .sql()
+            .to_owned(),
+    );
+    add(
+        "a record, by its id and a window of its time",
+        record(
+            &spec,
+            &Uuid::nil().to_string(),
+            day(),
+            day() + Duration::days(1),
+        )
+        .unwrap()
+        .sql()
+        .to_owned(),
+    );
+    add(
+        "a record's neighbours, of its top",
+        around(
+            &spec,
+            &cursor,
+            Some(&Uuid::nil().to_string()),
+            Duration::hours(2),
+            10,
+        )
+        .unwrap()
+        .sql()
+        .to_owned(),
+    );
+    add(
+        "a record's neighbours, of every top",
+        around(&spec, &cursor, None, Duration::hours(2), 10)
             .unwrap()
             .sql()
             .to_owned(),

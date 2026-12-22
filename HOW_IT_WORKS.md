@@ -155,6 +155,34 @@ count is any facet's sum (the level's, with nothing chosen of it — or the
 chosen values' counts when something is). The histogram's sum counts the
 whole buckets the window touches, which may reach past it.
 
+A cursor is written as text — the time in whole microseconds since the
+epoch, a `.`, the id — in one spelling, and read back the same (`Display`,
+`FromStr`). A microsecond is what PostgreSQL keeps, so a row's cursor reads
+back equal. Any other spelling (`+1…`, `01…`, `-0…`) is refused, and so is a
+time before the earliest a `timestamptz` holds (4714 BC), before any
+database sees it.
+
+## Neighbours
+
+`around` reads the rows either side of one row by the page's own order:
+`(time, id) < (row)` newest first for those before, `(time, id) >= (row)`
+oldest first for the row and those after, each `LIMIT`ed, then put oldest
+first. TimescaleDB excludes chunks, and compressed batches, by a plain
+comparison of the time, not by the row comparison, so each half is also
+bounded on both sides in that form: `time >= row - span AND time <= row`
+before, `time >= row AND time <= row + span` after. Without the bound at
+the row, the half before would open every chunk newer than the row and the
+half after every chunk older; with it, a row a month old reads the chunks
+of its span alone (a test counts them in the plan). A span reaching past
+what PostgreSQL holds is cut to its ends, so a huge span means every row
+either side, not a refused timestamp. Two rows of one instant are each
+other's neighbours, ordered by id, not lost. The `top` is a value bound into
+both halves, not a sub-select of the row's: a compressed chunk segmented by
+the `top` skips the other segments only for a value it knows when the plan
+starts. So a host reads the row first — `record`, by its id within a window
+of its time, which bounds the chunks read — and asks `around` with what the
+row holds.
+
 ## Governing
 
 magic_logs owns no authorization, and the tables cannot carry it:
