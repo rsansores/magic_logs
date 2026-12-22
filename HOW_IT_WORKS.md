@@ -175,13 +175,13 @@ the row, the half before would open every chunk newer than the row and the
 half after every chunk older; with it, a row a month old reads the chunks
 of its span alone (a test counts them in the plan). A span reaching past
 what PostgreSQL holds is cut to its ends, so a huge span means every row
-either side, not a refused timestamp. Two rows of
-one instant are each other's neighbours, ordered by id, not lost. The `top`
-is a value bound into both halves, not a sub-select of the row's: a
-compressed chunk segmented by the `top` skips the other segments only for a
-value it knows when the plan starts. So a host reads the row first —
-`record`, by its id within a window of its time, which bounds the chunks
-read — and asks `around` with what the row holds.
+either side, not a refused timestamp. Two rows of one instant are each
+other's neighbours, ordered by id, not lost. The `top` is a value bound into
+both halves, not a sub-select of the row's: a compressed chunk segmented by
+the `top` skips the other segments only for a value it knows when the plan
+starts. So a host reads the row first — `record`, by its id within a window
+of its time, which bounds the chunks read — and asks `around` with what the
+row holds.
 
 ## Governing
 

@@ -407,15 +407,16 @@ fn cast_of(sql: &str) -> (String, &'static str, &'static str) {
     (bare, open, close)
 }
 
-/// `column op value`, the value bound as text and cast as [`cast_of`] says.
+/// `column op value`, the value bound as text and cast as `cast`, what
+/// [`cast_of`] answered for the column's type, says.
 fn push_compared(
     qb: &mut QueryBuilder<'static, Postgres>,
     column: &str,
     op: &str,
-    sql: &str,
+    cast: &(String, &str, &str),
     value: &str,
 ) {
-    let (bare, open, close) = cast_of(sql);
+    let (bare, open, close) = cast;
     qb.push(format!("{} {op} {open}", ident(column)));
     qb.push_bind(value.to_owned());
     qb.push(format!("::{bare}{close}"));
@@ -457,14 +458,14 @@ fn push_where(
         let Some(field) = spec.field(name) else {
             continue;
         };
-        let (sql, open, close) = cast_of(field.column.sql);
-        let sql = sql.as_str();
+        let cast = cast_of(field.column.sql);
+        let (sql, open, close) = (cast.0.as_str(), cast.1, cast.2);
         match condition {
             // One value is `=`, not `= ANY`: TimescaleDB before 2.31 consults
             // a column's bloom filter only for the former.
             Condition::AnyOf(values) if values.len() == 1 => {
                 qb.push(" AND ");
-                push_compared(qb, name, "=", field.column.sql, &values[0]);
+                push_compared(qb, name, "=", &cast, &values[0]);
             }
             Condition::AnyOf(values) if !values.is_empty() => {
                 qb.push(format!(" AND {} = ANY({open}", ident(name)));
@@ -481,7 +482,7 @@ fn push_where(
                 for (bound, op) in [(min, ">="), (max, "<=")] {
                     if let Some(value) = bound {
                         qb.push(" AND ");
-                        push_compared(qb, name, op, field.column.sql, value);
+                        push_compared(qb, name, op, &cast, value);
                     }
                 }
             }
@@ -615,7 +616,7 @@ pub fn around(
             if !fits(column.sql, value) {
                 return Err(Error::DoesNotFit(column.name.to_owned(), value.to_owned()));
             }
-            Some((column, value))
+            Some((column, cast_of(column.sql), value))
         }
         None => None,
     };
@@ -640,8 +641,8 @@ pub fn around(
             qb.push(" UNION ALL ");
         }
         qb.push(format!("(SELECT * FROM {} WHERE ", source(spec, Tier::Raw)));
-        if let Some((column, value)) = top {
-            push_compared(&mut qb, column.name, "=", column.sql, value);
+        if let Some((column, cast, value)) = &top {
+            push_compared(&mut qb, column.name, "=", cast, value);
             qb.push(" AND ");
         }
         qb.push(format!("{time} >= "));

@@ -726,13 +726,13 @@ fn a_record_and_its_neighbours_are_held_to_the_table() {
 
     #[derive(MagicLog)]
     #[log(name = "plain", schema = "private")]
-    #[allow(dead_code)]
     struct Plain {
         #[log(id)]
         id: Uuid,
         #[log(time)]
         at: DateTime<Utc>,
     }
+    let _ = |p: Plain| (p.id, p.at);
     assert_eq!(
         around(&Plain::SPEC, &at, Some("x"), Duration::hours(1), 1).err(),
         Some(Error::NoTop)
@@ -743,7 +743,6 @@ fn a_record_and_its_neighbours_are_held_to_the_table() {
     // is: the cast would cut it into another entity's.
     #[derive(MagicLog)]
     #[log(name = "coded", schema = "private")]
-    #[allow(dead_code)]
     struct Coded {
         #[log(id)]
         id: Uuid,
@@ -752,6 +751,7 @@ fn a_record_and_its_neighbours_are_held_to_the_table() {
         #[log(top, sql = "bit(3)")]
         code: String,
     }
+    let _ = |c: Coded| (c.id, c.at, c.code);
     assert_eq!(
         around(&Coded::SPEC, &at, Some("1010"), Duration::hours(1), 1).err(),
         Some(Error::DoesNotFit("code".into(), "1010".into()))
