@@ -91,8 +91,9 @@ pub use spec::{Column, Field, MagicLog, Sparse, Spec, Storage, Tier};
 /// What a filter or a question was refused for.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum Error {
-    /// The window ends where it begins, or before.
-    #[error("the window ends before it begins")]
+    /// A filter's window ends where it begins, or before; `record`'s ends
+    /// before it begins; or `around`'s span is negative.
+    #[error("the window ends before it begins, or the span is negative")]
     Window,
     /// A filter, a facet or a grouping names a field the table does not have.
     #[error("the table has no field `{0}`")]
@@ -107,13 +108,15 @@ pub enum Error {
     /// microseconds.
     #[error("the step is not a whole number of microseconds, at least one")]
     Step,
-    /// A page or a grouping asked for fewer than no rows.
+    /// A page, a grouping or `around` asked for fewer than no rows.
     #[error("the limit is negative")]
     Limit,
-    /// `grouped` asked of a table with no `#[log(top)]`.
-    #[error("the table has no `top` to group by")]
+    /// `grouped`, or `around` narrowed to a `top`, asked of a table with no
+    /// `#[log(top)]`.
+    #[error("the table has no `top` to group or narrow by")]
     NoTop,
-    /// A value no row of the field can hold: a bit string of another length
+    /// A value no row of the field can hold — a filter's, or `around`'s
+    /// `top`: a bit string of another length
     /// than a `bit(n)`'s, longer than a `varbit(n)`'s, or more than one
     /// byte for a `"char"`. Cast, it would be cut or padded into another.
     #[error("`{1}` cannot be a value of `{0}`")]

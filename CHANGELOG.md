@@ -3,17 +3,23 @@
 ## 0.2.1 — unreleased
 
 - **A cursor as text.** `Cursor` is `Display` and `FromStr`: the time in
-  microseconds since the epoch, a `.`, and the id
-  (`1762000000123456.0190…`), read back as the same cursor. Text that is not
-  one — no `.`, a time that is not a whole number, or one outside the years
-  1 to 9999 — is a `ParseCursorError`. `Cursor` is `PartialEq` and `Eq`.
+  whole microseconds since the epoch, a `.`, and the id
+  (`1762000000123456.0190…`), in one spelling (no `+`, no leading zero).
+  A row's cursor reads back equal; a time finer than a microsecond is
+  written cut to it. Text that is not one — no `.`, a time not in that
+  spelling, or one before the earliest a PostgreSQL `timestamptz` holds
+  (4714 BC) — is a `ParseCursorError`. `Cursor` is `PartialEq` and `Eq`.
 - **A row and its neighbours.** `record(spec, id, from, to)` reads the row
   `id` whose time is within a window; `around(spec, &cursor, top, span,
   each)` reads up to `each` rows either side of it within `span`, oldest
   first, by time then id — of one `top` value when given, bound as a value
-  so a compressed chunk skips every other `top`'s segments. A negative
-  `each` is `Error::Limit`, a negative `span` `Error::Window`, a `top` of a
-  table without one `Error::NoTop`.
+  so a compressed chunk skips every other `top`'s segments, and each half
+  bounded by plain time comparisons on both sides so only the chunks of the
+  span are read. A span past what PostgreSQL holds is cut to its ends. A
+  negative `each` is `Error::Limit`, a negative `span` `Error::Window`, a
+  `top` of a table without one `Error::NoTop`, a `top` value its column
+  cannot hold whole `Error::DoesNotFit`; the docs of those errors, and the
+  messages of `Window` and `NoTop`, now name these questions too.
 - What the migration writes (`tests/golden/migration.sql`) and the rows the
   explorer reads (`explorer/src/core/contract/rows.ts`) are unchanged; the
   API only grows (`magic_logs/public-api/`), and the explorer's exports are

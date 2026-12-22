@@ -131,11 +131,16 @@ impl Filter {
 
 /// Where a page ends: the next one begins after this row.
 ///
-/// As text — a page's `next` in a URL — it is the time in microseconds since
-/// the Unix epoch, a `.`, and the id as it is: `1762000000123456.0190…`.
-/// [`FromStr`](std::str::FromStr) reads back what [`Display`](std::fmt::Display)
-/// writes, the same cursor, and refuses any other text; the id is read as
-/// text, for the database to cast as it casts a page's.
+/// As text — a page's `next` in a URL — it is the time in whole
+/// microseconds since the Unix epoch, a `.`, and the id as it is:
+/// `1762000000123456.0190…`. [`Display`](std::fmt::Display) writes the one
+/// canonical spelling (no `+`, no leading zero), to the microsecond: the
+/// precision PostgreSQL keeps, so the cursor of any row a page read reads
+/// back equal; a time a host built with a finer part is written cut to its
+/// microsecond. [`FromStr`](std::str::FromStr) reads that spelling back and
+/// refuses any other: a time not in canonical form, or one PostgreSQL's
+/// `timestamptz` cannot hold (before 4714 BC). The id is read as text, for
+/// the database to cast as it casts a page's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cursor {
     /// The row's time.
@@ -151,7 +156,8 @@ impl std::fmt::Display for Cursor {
 }
 
 /// Text that is not a [`Cursor`]: no `.`, a time that is not a whole number
-/// of microseconds, or one outside the years 1 to 9999.
+/// of microseconds written as [`Cursor`]'s `Display` writes it, or one before
+/// the earliest instant PostgreSQL holds.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("`{0}` is not a cursor")]
 pub struct ParseCursorError(pub String);
@@ -159,25 +165,32 @@ pub struct ParseCursorError(pub String);
 impl std::str::FromStr for Cursor {
     type Err = ParseCursorError;
 
-    /// The cursor `text` names. The time is held to the years 1 to 9999 —
-    /// those ISO 8601 writes in four digits, and every database and `chrono`
-    /// hold — so a cursor no row wrote is refused here, not by the database
-    /// it would be sent to. Everything after the first `.` is the id.
+    /// The cursor `text` names; everything after the first `.` is the id.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        use chrono::Datelike;
         let refused = || ParseCursorError(text.to_owned());
         let (micros, id) = text.split_once('.').ok_or_else(refused)?;
         let time = micros
             .parse::<i64>()
             .ok()
+            .filter(|n| n.to_string() == micros)
             .and_then(DateTime::from_timestamp_micros)
-            .filter(|t| (1..=9999).contains(&t.year()))
+            .filter(|t| *t >= earliest())
             .ok_or_else(refused)?;
         Ok(Self {
             time,
             id: id.to_owned(),
         })
     }
+}
+
+/// The earliest instant a PostgreSQL `timestamptz` holds: 4714-11-24 BC,
+/// midnight UTC. The latest it holds (294276 AD) is past `chrono`'s.
+fn earliest() -> DateTime<Utc> {
+    // Year 0 is 1 BC: 4714 BC is -4713.
+    chrono::NaiveDate::from_ymd_opt(-4713, 11, 24)
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .map(|t| t.and_utc())
+        .unwrap_or(DateTime::<Utc>::MIN_UTC)
 }
 
 /// One bar of the histogram: the rows holding `stack` in the bucket that
@@ -373,6 +386,41 @@ enum Bounds {
     Buckets(Duration),
 }
 
+/// A value sent as text, as the column of type `sql` compares with it: its
+/// bare type, and whether it is cast in place or in an InitPlan.
+///
+/// A cast from text that is not immutable (to a timestamp, an enum) is no
+/// constant to TimescaleDB's filter on compressed chunks, which then refuses
+/// it: such values are cast once, in an InitPlan. One that is (a number,
+/// text, a uuid) is cast in place, which lets the filter run vectorized on
+/// compressed batches where its type does (not a `numeric`); an InitPlan's
+/// value never does. Cast to the bare type: a typmod would round a bound
+/// (`numeric(15,3)`) or cut a value short (`varchar(3)`) before it is
+/// compared.
+fn cast_of(sql: &str) -> (String, &'static str, &'static str) {
+    let bare = bare_type(sql);
+    let (open, close) = if immutable_input(&bare) {
+        ("", "")
+    } else {
+        ("(SELECT ", ")")
+    };
+    (bare, open, close)
+}
+
+/// `column op value`, the value bound as text and cast as [`cast_of`] says.
+fn push_compared(
+    qb: &mut QueryBuilder<'static, Postgres>,
+    column: &str,
+    op: &str,
+    sql: &str,
+    value: &str,
+) {
+    let (bare, open, close) = cast_of(sql);
+    qb.push(format!("{} {op} {open}", ident(column)));
+    qb.push_bind(value.to_owned());
+    qb.push(format!("::{bare}{close}"));
+}
+
 /// `WHERE` the time, every field's values and the search.
 fn push_where(
     qb: &mut QueryBuilder<'static, Postgres>,
@@ -409,28 +457,14 @@ fn push_where(
         let Some(field) = spec.field(name) else {
             continue;
         };
-        // A cast from text that is not immutable (to a timestamp, an enum) is
-        // no constant to TimescaleDB's filter on compressed chunks, which then
-        // refuses it: such values are cast once, in an InitPlan. One that is
-        // (a number, text, a uuid) is cast in place, which lets the filter
-        // run vectorized on compressed batches where its type does (not a
-        // `numeric`); an InitPlan's value never does.
-        // Cast to the bare type: a typmod would round a bound (`numeric(15,3)`)
-        // or cut a value short (`varchar(3)`) before it is compared.
-        let bare = bare_type(field.column.sql);
-        let sql = bare.as_str();
-        let (open, close) = if immutable_input(sql) {
-            ("", "")
-        } else {
-            ("(SELECT ", ")")
-        };
+        let (sql, open, close) = cast_of(field.column.sql);
+        let sql = sql.as_str();
         match condition {
             // One value is `=`, not `= ANY`: TimescaleDB before 2.31 consults
             // a column's bloom filter only for the former.
             Condition::AnyOf(values) if values.len() == 1 => {
-                qb.push(format!(" AND {} = {open}", ident(name)));
-                qb.push_bind(values[0].clone());
-                qb.push(format!("::{sql}{close}"));
+                qb.push(" AND ");
+                push_compared(qb, name, "=", field.column.sql, &values[0]);
             }
             Condition::AnyOf(values) if !values.is_empty() => {
                 qb.push(format!(" AND {} = ANY({open}", ident(name)));
@@ -446,9 +480,8 @@ fn push_where(
             Condition::Between { min, max } => {
                 for (bound, op) in [(min, ">="), (max, "<=")] {
                     if let Some(value) = bound {
-                        qb.push(format!(" AND {} {op} {open}", ident(name)));
-                        qb.push_bind(value.clone());
-                        qb.push(format!("::{sql}{close}"));
+                        qb.push(" AND ");
+                        push_compared(qb, name, op, field.column.sql, value);
                     }
                 }
             }
@@ -551,12 +584,16 @@ pub fn record(
 /// The row at `at` and its neighbours, oldest first — by time, then id:
 /// up to `each` rows before it within `span`, the row itself when the view
 /// holds it, and up to `each` after it within `span` (`each + 1` from it on
-/// when it is not there). Both ends of the span are inclusive. Of the
-/// `top` value `top` alone when given — the rows one entity made — of every
-/// row otherwise; no filter narrows them. Two rows of one instant are each
+/// when it is not there). Both ends of the span are inclusive, and a span
+/// reaching past what PostgreSQL holds reaches to its end. Of the `top`
+/// value `top` alone when given — the rows one entity made — of every row
+/// otherwise; no filter narrows them. Two rows of one instant are each
 /// other's neighbours, ordered by id.
 ///
-/// `top` is a value, not a question, so a compressed chunk skips every other
+/// Each half bounds the time on both sides — the span's end and the row's
+/// own time — in the plain form TimescaleDB excludes chunks, and compressed
+/// batches, by: the row comparison that orders the ties excludes none. `top`
+/// is a value, not a question, so a compressed chunk skips every other
 /// `top`'s segments: a host reads the row first ([`record`]) and asks this
 /// with what it holds.
 pub fn around(
@@ -573,30 +610,28 @@ pub fn around(
         return Err(Error::Window);
     }
     let top = match top {
-        Some(value) => Some((spec.top.ok_or(Error::NoTop)?, value)),
+        Some(value) => {
+            let column = spec.top.ok_or(Error::NoTop)?;
+            if !fits(column.sql, value) {
+                return Err(Error::DoesNotFit(column.name.to_owned(), value.to_owned()));
+            }
+            Some((column, value))
+        }
         None => None,
     };
+    let first = at
+        .time
+        .checked_sub_signed(span)
+        .map_or(earliest(), |t| t.max(earliest()));
+    let last = at
+        .time
+        .checked_add_signed(span)
+        .unwrap_or(DateTime::<Utc>::MAX_UTC);
     let (time, id) = (ident(spec.time), ident(spec.id.name));
     let mut qb = QueryBuilder::new("SELECT * FROM (");
-    for (i, (bound, op, keyed, order, more)) in [
-        (
-            at.time
-                .checked_sub_signed(span)
-                .unwrap_or(DateTime::<Utc>::MIN_UTC),
-            ">=",
-            "<",
-            "DESC",
-            0,
-        ),
-        (
-            at.time
-                .checked_add_signed(span)
-                .unwrap_or(DateTime::<Utc>::MAX_UTC),
-            "<=",
-            ">=",
-            "ASC",
-            1,
-        ),
+    for (i, (from, to, keyed, order, more)) in [
+        (first, at.time, "<", "DESC", 0),
+        (at.time, last, ">=", "ASC", 1),
     ]
     .into_iter()
     .enumerate()
@@ -606,18 +641,13 @@ pub fn around(
         }
         qb.push(format!("(SELECT * FROM {} WHERE ", source(spec, Tier::Raw)));
         if let Some((column, value)) = top {
-            let bare = bare_type(column.sql);
-            let (open, close) = if immutable_input(&bare) {
-                ("", "")
-            } else {
-                ("(SELECT ", ")")
-            };
-            qb.push(format!("{} = {open}", ident(column.name)));
-            qb.push_bind(value.to_owned());
-            qb.push(format!("::{bare}{close} AND "));
+            push_compared(&mut qb, column.name, "=", column.sql, value);
+            qb.push(" AND ");
         }
-        qb.push(format!("{time} {op} "));
-        qb.push_bind(bound);
+        qb.push(format!("{time} >= "));
+        qb.push_bind(from);
+        qb.push(format!(" AND {time} <= "));
+        qb.push_bind(to);
         qb.push(format!(" AND ({time}, {id}) {keyed} ("));
         qb.push_bind(at.time);
         qb.push(", ");

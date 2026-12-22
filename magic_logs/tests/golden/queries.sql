@@ -53,7 +53,7 @@ SELECT top, value, sum(n)::bigint AS count, min(first) AS first_at, max(last) AS
 SELECT * FROM "api"."events" WHERE "id" = $1::uuid AND "at" >= $2 AND "at" <= $3;
 
 -- a record's neighbours, of its top
-SELECT * FROM ((SELECT * FROM "api"."events" WHERE "unit_id" = $1::uuid AND "at" >= $2 AND ("at", "id") < ($3, $4::uuid) ORDER BY "at" DESC, "id" DESC LIMIT $5) UNION ALL (SELECT * FROM "api"."events" WHERE "unit_id" = $6::uuid AND "at" <= $7 AND ("at", "id") >= ($8, $9::uuid) ORDER BY "at" ASC, "id" ASC LIMIT $10)) AS neighbours ORDER BY "at", "id";
+SELECT * FROM ((SELECT * FROM "api"."events" WHERE "unit_id" = $1::uuid AND "at" >= $2 AND "at" <= $3 AND ("at", "id") < ($4, $5::uuid) ORDER BY "at" DESC, "id" DESC LIMIT $6) UNION ALL (SELECT * FROM "api"."events" WHERE "unit_id" = $7::uuid AND "at" >= $8 AND "at" <= $9 AND ("at", "id") >= ($10, $11::uuid) ORDER BY "at" ASC, "id" ASC LIMIT $12)) AS neighbours ORDER BY "at", "id";
 
 -- a record's neighbours, of every top
-SELECT * FROM ((SELECT * FROM "api"."events" WHERE "at" >= $1 AND ("at", "id") < ($2, $3::uuid) ORDER BY "at" DESC, "id" DESC LIMIT $4) UNION ALL (SELECT * FROM "api"."events" WHERE "at" <= $5 AND ("at", "id") >= ($6, $7::uuid) ORDER BY "at" ASC, "id" ASC LIMIT $8)) AS neighbours ORDER BY "at", "id";
+SELECT * FROM ((SELECT * FROM "api"."events" WHERE "at" >= $1 AND "at" <= $2 AND ("at", "id") < ($3, $4::uuid) ORDER BY "at" DESC, "id" DESC LIMIT $5) UNION ALL (SELECT * FROM "api"."events" WHERE "at" >= $6 AND "at" <= $7 AND ("at", "id") >= ($8, $9::uuid) ORDER BY "at" ASC, "id" ASC LIMIT $10)) AS neighbours ORDER BY "at", "id";

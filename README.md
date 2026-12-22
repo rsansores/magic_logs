@@ -262,9 +262,12 @@ the field. `histogram` stacks by the table's `stack`; `histogram_by` by any
 field, or by none.
 
 A cursor crosses a URL as text: `cursor.to_string()` writes it
-(`1762000000123456.0190…`, the time in microseconds and the id) and
-`text.parse::<Cursor>()` reads it back, refusing anything else with a
+(`1762000000123456.0190…`, the time in whole microseconds and the id, one
+spelling) and `text.parse::<Cursor>()` reads it back, refusing any other
+spelling, and a time PostgreSQL cannot hold, with a
 [`ParseCursorError`](https://docs.rs/magic_logs/latest/magic_logs/struct.ParseCursorError.html).
+A row's cursor reads back equal; a time finer than a microsecond is
+written cut to it.
 
 One row and what happened around it is two questions: `record(spec, id,
 from, to)` finds the row by its id within a window of its time, and
@@ -279,12 +282,14 @@ compressed chunk skips every other `top`'s segments.
 | `facets` | exact, in parts: whole days from the daily counts, whole hours from the hourly, the edge minutes from the rows; the rows alone for what no count keeps |
 | `grouped` | exact, in the same parts of the counts per `top`; the rows alone for what they do not keep |
 | `record` | the rows of the chunks the window touches, by the id |
-| `around` | the rows, from `(top, time DESC, id DESC)` when it names the `top`, from `(time DESC, id DESC)` otherwise |
+| `around` | the rows of the chunks between the row and each end of the span, from `(top, time DESC, id DESC)` when it names the `top`, from `(time DESC, id DESC)` otherwise |
 
 A refused question — a window that ends before it begins, a field the table
 does not have, one named twice, a search of a table that searches nothing,
 a step shorter than a microsecond or not whole microseconds, a negative
-limit or span, neighbours of a `top` the table does not have, a value a `bit(n)` or `"char"` column cannot hold whole — is an
+limit or span, neighbours of a `top` the table does not have, a value a
+`bit(n)` or `"char"` column cannot hold whole (a filter's, or a `top`'s) —
+is an
 [`Error`](https://docs.rs/magic_logs/latest/magic_logs/enum.Error.html),
 before any SQL is written: answer it as the caller's mistake. A value is
 sent as text and cast by the database to the column's type: one that does
